@@ -51,6 +51,7 @@ router.message.filter(
 )
 
 PRESETS_FILE = Path(__file__).with_name("ans_presets.json")
+TELEGRAM_CAPTION_LIMIT = 1024
 _PRESETS_LOCK = asyncio.Lock()
 _PRESETS_CACHE: dict[str, str | dict] | None = None
 
@@ -60,10 +61,6 @@ def _normalize_key(key: str) -> str:
 
 
 async def _load_presets_from_disk() -> dict[str, str | dict]:
-    """
-    Reads presets JSON from disk. If file doesn't exist, creates an empty one.
-    Supports both string values and dict values with text/photo_file_id.
-    """
     if not PRESETS_FILE.exists():
         PRESETS_FILE.write_text("{}", encoding="utf-8")
 
@@ -84,7 +81,7 @@ async def _load_presets_from_disk() -> dict[str, str | dict]:
             continue
         if isinstance(v, str):
             out[nk] = v
-        elif isinstance(v, dict) and ("text" in v or "photo_file_id" in v):
+        elif isinstance(v, dict) and {"text", "photo_file_id", "video_file_id"}.intersection(v):
             out[nk] = v
     return out
 
@@ -147,7 +144,7 @@ async def help_command(message: Message, manager: Manager) -> None:
 <b>Пресеты (быстрые ответы):</b>
 • /ans — показать кнопки с пресетами
 • /add [key] [текст] — добавить текстовый пресет
-• /add [key] (ответом на фото) — добавить фото-пресет
+• /add [key] (ответом на фото или видео) — сохранить вложение с подписью
 • /add [key] (ответом на сообщение) — взять текст из сообщения
 • /del [key] — удалить пресет
 • /list — список всех пресетов
@@ -162,6 +159,7 @@ async def help_command(message: Message, manager: Manager) -> None:
 <code>/add привет Здравствуйте! Чем могу помочь?</code>
 <code>/add инструкция</code> (ответом на сообщение с текстом)
 <code>/add скрин</code> (ответом на фото)
+<code>/add видеоинструкция</code> (ответом на видео)
 
 <b>Советы:</b>
 • Ключ пресета автоматически приводится к нижнему регистру
@@ -194,9 +192,6 @@ async def ans_command(message: Message, redis: PostgresStorage) -> None:
     MagicData(F.event_chat.id == F.config.bot.GROUP_ID),  # type: ignore
 )
 async def ans_callback(callback: CallbackQuery, manager: Manager, redis: PostgresStorage, stats_storage: StatsStorage) -> None:
-    """
-    On preset button click: sends preset text to user напрямую, и подтверждает в топике.
-    """
     if not callback.message or callback.message.message_thread_id is None:
         await callback.answer("Это можно использовать только в топиках.", show_alert=True)
         return
@@ -210,13 +205,14 @@ async def ans_callback(callback: CallbackQuery, manager: Manager, redis: Postgre
         await callback.answer("Пресет не найден (возможно обновили файл). Нажми /ans заново.", show_alert=True)
         return
 
-    # Определяем текст и photo_file_id из пресета
     if isinstance(preset_value, dict):
         preset_text = preset_value.get("text", "")
         photo_file_id = preset_value.get("photo_file_id")
+        video_file_id = preset_value.get("video_file_id")
     else:
         preset_text = preset_value
         photo_file_id = None
+        video_file_id = None
 
     user_data = await redis.get_by_message_thread_id(callback.message.message_thread_id)
     if not user_data:
@@ -234,7 +230,14 @@ async def ans_callback(callback: CallbackQuery, manager: Manager, redis: Postgre
     error_text: str | None = None
 
     try:
-        if photo_file_id:
+        if video_file_id:
+            await callback.bot.send_video(
+                chat_id=user_data.id,
+                video=video_file_id,
+                caption=preset_text or None,
+                parse_mode=None,
+            )
+        elif photo_file_id:
             await callback.bot.send_photo(
                 chat_id=user_data.id,
                 photo=photo_file_id,
@@ -253,12 +256,10 @@ async def ans_callback(callback: CallbackQuery, manager: Manager, redis: Postgre
         error_text = manager.group_text.get("message_not_sent")
 
     if ok:
-        # Обновляем статус диалога
         user_data.has_bot_replied = True
         user_data.has_sent_message = False
         await redis.update_user(user_data.id, user_data)
 
-        # Засчитываем ответ админу в статистику
         if callback.message.message_thread_id and callback.from_user:
             await stats_storage.record_response(
                 message_thread_id=callback.message.message_thread_id,
@@ -266,19 +267,20 @@ async def ans_callback(callback: CallbackQuery, manager: Manager, redis: Postgre
                 responder_name=callback.from_user.full_name,
             )
 
-        # Переименовываем тему (эмодзи 🔑)
         full_name = _clean_name(user_data.full_name) or "Пользователь"
         new_title = f"{full_name} 🔑"
-        print(f"[DEBUG] Переименовываем тему (пресет): {new_title}")
         if user_data.message_thread_id:
             try:
                 await edit_forum_topic_title(callback.bot, manager.config, user_data.message_thread_id, new_title)
             except Exception:
                 pass
 
-    # Подтверждение в топике
     if ok:
-        display_text = f"[Фото] {preset_text}" if photo_file_id and preset_text else "[Фото]" if photo_file_id else preset_text
+        display_text = preset_text
+        if video_file_id:
+            display_text = f"[Видео] {preset_text}" if preset_text else "[Видео]"
+        elif photo_file_id:
+            display_text = f"[Фото] {preset_text}" if preset_text else "[Фото]"
         confirm = f"✅ Отправлено пользователю пресетом:\n{hd.quote(display_text)}"
     else:
         confirm = f"❌ Не удалось отправить: {hd.quote(error_text or 'ошибка')}"
@@ -287,8 +289,11 @@ async def ans_callback(callback: CallbackQuery, manager: Manager, redis: Postgre
         await callback.message.reply(confirm)
 
 
-async def _add_preset(message: Message, manager: Manager, key: str, extra_text: str | None = None) -> None:
-    """Универсальная функция добавления пресета."""
+def _fits_caption(text: str) -> bool:
+    return len(text.encode("utf-16-le")) // 2 <= TELEGRAM_CAPTION_LIMIT
+
+
+async def _add_preset(message: Message, key: str, extra_text: str | None = None) -> None:
     global _PRESETS_CACHE
 
     key = _normalize_key(key)
@@ -300,19 +305,21 @@ async def _add_preset(message: Message, manager: Manager, key: str, extra_text: 
     value: str | dict | None = None
     label: str = ""
 
-    # 1. Ответ на фото
-    if reply and reply.photo:
+    if reply and reply.video:
+        caption = reply.caption or extra_text or ""
+        if not _fits_caption(caption):
+            await message.reply(f"Подпись слишком длинная. Допустимо до {TELEGRAM_CAPTION_LIMIT} символов.")
+            return
+        value = {"text": caption, "video_file_id": reply.video.file_id}
+        label = f"[Видео] {caption}" if caption else "[Видео]"
+    elif reply and reply.photo:
         file_id = reply.photo[-1].file_id
         caption = reply.caption or extra_text or ""
         value = {"text": caption, "photo_file_id": file_id}
         label = f"[Фото] {caption}" if caption else "[Фото]"
-
-    # 2. Ответ на текстовое сообщение
     elif reply and reply.text:
         value = reply.text
         label = value[:50] + "..." if len(value) > 50 else value
-
-    # 3. Текст в самой команде
     elif extra_text:
         value = extra_text
         label = value[:50] + "..." if len(value) > 50 else value
@@ -322,25 +329,22 @@ async def _add_preset(message: Message, manager: Manager, key: str, extra_text: 
             "Использование:\n"
             "• /add [key] [text] — текст в команде\n"
             "• /add [key] (ответом на сообщение) — текст из ответа\n"
-            "• /add [key] (ответом на фото) — фото с подписью"
+            "• /add [key] (ответом на фото или видео) — вложение с подписью"
         )
         return
 
     async with _PRESETS_LOCK:
         if _PRESETS_CACHE is None:
             _PRESETS_CACHE = await _load_presets_from_disk()
-        _PRESETS_CACHE[key] = value
-        await save_presets(_PRESETS_CACHE)
+        presets = {**_PRESETS_CACHE, key: value}
+        await save_presets(presets)
+        _PRESETS_CACHE = presets
 
     await message.reply(f"✅ Сохранил пресет: {hbold(hd.quote(key))}\n{hd.quote(label)}")
 
 
 @router.message(Command("add"))
 async def add_preset_command(message: Message, manager: Manager) -> None:
-    """
-    /add [key] [text] — добавить пресет.
-    Можно использовать ответом на сообщение/фото.
-    """
     if not _is_admin(message, manager):
         await message.reply("⛔️ Недостаточно прав.")
         return
@@ -350,13 +354,13 @@ async def add_preset_command(message: Message, manager: Manager) -> None:
         await message.reply(
             "Использование:\n"
             "• /add [key] [text]\n"
-            "• /add [key] (ответом на сообщение/фото)"
+            "• /add [key] (ответом на текст, фото или видео)"
         )
         return
 
     key = parts[1]
     extra_text = parts[2].strip() if len(parts) > 2 else None
-    await _add_preset(message, manager, key, extra_text)
+    await _add_preset(message, key, extra_text)
 
 
 @router.message(Command("del"))
@@ -405,6 +409,16 @@ async def list_presets_command(message: Message, manager: Manager) -> None:
     await message.reply(f"Пресеты ({len(presets)}):\n{keys}")
 
 
+async def _show_video_preset(message: Message, key: str, video_file_id: str, text: str) -> None:
+    title = f"{hbold(hd.quote(key))}:"
+    caption = text or "[без текста]"
+    if _fits_caption(f"{key}:\n{caption}"):
+        await message.reply_video(video=video_file_id, caption=f"{title}\n{hd.quote(caption)}")
+    else:
+        await message.reply_video(video=video_file_id, caption=title)
+        await message.reply(hd.quote(caption))
+
+
 @router.message(Command("show"))
 async def show_preset_command(message: Message, manager: Manager) -> None:
     """/show [key] — показать содержимое пресета."""
@@ -427,8 +441,11 @@ async def show_preset_command(message: Message, manager: Manager) -> None:
 
     if isinstance(value, dict):
         text = value.get("text", "")
+        video_id = value.get("video_file_id")
         photo_id = value.get("photo_file_id")
-        if photo_id:
+        if video_id:
+            await _show_video_preset(message, key, video_id, text)
+        elif photo_id:
             await message.reply_photo(photo=photo_id, caption=f"{hbold(hd.quote(key))}:\n{text or '[без текста]'}")
         else:
             await message.reply(f"{hbold(hd.quote(key))}:\n{hd.quote(text)}")
@@ -466,7 +483,7 @@ async def edit_presets(message: Message, manager: Manager) -> None:
             "• /edit reload — перечитать файл\n\n"
             "Добавление пресетов:\n"
             "• /add [key] [text]\n"
-            "• /add [key] (ответом на сообщение/фото)"
+            "• /add [key] (ответом на текст, фото или видео)"
         )
         return
 
@@ -500,6 +517,10 @@ async def edit_presets(message: Message, manager: Manager) -> None:
             return
         if isinstance(value, dict):
             text = value.get("text", "")
+            video_id = value.get("video_file_id")
+            if video_id:
+                await _show_video_preset(message, key, video_id, text)
+                return
             has_photo = "photo_file_id" in value
             display = f"[Фото] {text}" if has_photo and text else "[Фото]" if has_photo else text
             await message.reply(f"{hbold(hd.quote(key))}:\n{hd.quote(display)}")
@@ -529,11 +550,11 @@ async def edit_presets(message: Message, manager: Manager) -> None:
 
     if action in {"add", "set", "upd", "update"}:
         if len(parts) < 3:
-            await message.reply("Использование: /add [key] [text]\nИли ответом на сообщение/фото: /add [key]")
+            await message.reply("Использование: /add [key] [text]\nИли ответом на текст, фото или видео: /add [key]")
             return
         key = parts[2]
         extra_text = parts[3].strip() if len(parts) > 3 else None
-        await _add_preset(message, manager, key, extra_text)
+        await _add_preset(message, key, extra_text)
         return
 
     await message.reply("Неизвестная команда. Напиши /edit help.")
